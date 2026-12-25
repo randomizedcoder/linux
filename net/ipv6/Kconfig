@@ -18,6 +18,12 @@ menuconfig IPV6
 
 if IPV6
 
+config IPV6_ILNP
+	bool "Experimental ILNPv6 TCP support"
+	help
+	  Enable experimental Identifier-Locator Network Protocol state
+	  for opt-in IPv6 TCP sockets. If unsure, say N.
+
 config IPV6_ROUTER_PREF
 	bool "IPv6: Router Preference (RFC 4191) support"
 	help
