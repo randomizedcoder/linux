@@ -576,6 +576,8 @@ int do_ipv6_setsockopt(struct sock *sk, int level, int optname,
 			retv = -EALREADY;
 			break;
 		}
+		/* ilnp_tcp_xmit() needs a separate checksum for each segment. */
+		sk_gso_disable(sk);
 		get_random_bytes(np->ilnp.tx.value, val);
 		np->ilnp.tx.len = val;
 		retv = 0;
