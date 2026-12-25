@@ -307,6 +307,38 @@ bool ilnp_match_tx(struct ilnp_session *s, const struct ilnp_nonce *tx)
 	return tx->len == s->tx.len && !memcmp(tx->value, s->tx.value, tx->len);
 }
 
+enum ilnp_rx_action {
+	ILNP_RX_DROP,
+	ILNP_RX_DELIVER,
+	ILNP_RX_MOVE,
+};
+
+/* ilnp_lookup() already checked the NIDs and any supplied nonce. Recheck
+ * path-dependent fields under the writer lock. RFC 6744 allows data to
+ * precede an LU. Deliver it through normal TCP checksum and sequence
+ * validation, but keep replies on the current path until the LU arrives.
+ */
+static enum ilnp_rx_action ilnp_rx_path(struct ilnp_session *s,
+					const struct ipv6hdr *hdr, int dif,
+					bool has_nonce)
+{
+	struct ilnp_path path;
+
+	lockdep_assert_held(&s->lock);
+	ilnp_read_path(s, &path);
+	if (!ipv6_addr_equal(&path.local, &hdr->daddr) ||
+	    (path.ifindex && path.ifindex != dif))
+		return ILNP_RX_DROP;
+	if (ipv6_addr_equal(&path.peer, &hdr->saddr))
+		return ILNP_RX_DELIVER;
+	if (!has_nonce || s->mobile)
+		return ILNP_RX_DROP;
+	if (s->advertised.count && time_before(jiffies, s->candidate_until) &&
+	    ipv6_addr_equal(&s->candidate.peer, &hdr->saddr))
+		return ILNP_RX_MOVE;
+	return ILNP_RX_DELIVER;
+}
+
 struct sock *ilnp_flow_lookup(struct net *net, struct sk_buff *skb, int dif, int sdif)
 {
 	const struct ipv6hdr *hdr = ipv6_hdr(skb);
@@ -314,10 +346,9 @@ struct sock *ilnp_flow_lookup(struct net *net, struct sk_buff *skb, int dif, int
 	struct ilnp_nonce nonce, *rx = NULL;
 	u16 off = IP6CB(skb)->ilnp_nonce;
 	struct ilnp_session *s;
-	struct ilnp_path path;
+	enum ilnp_rx_action action;
 	struct ilnp_flow *f;
 	struct sock *sk = NULL, *drop = NULL;
-	bool move;
 
 	if (th->syn)
 		return NULL;
@@ -332,13 +363,8 @@ struct sock *ilnp_flow_lookup(struct net *net, struct sk_buff *skb, int dif, int
 	if (!s)
 		return NULL;
 	spin_lock_bh(&s->lock);
-	ilnp_read_path(s, &path);
-	move = !ipv6_addr_equal(&path.peer, &hdr->saddr);
-	if ((move && (!rx || s->mobile || !s->advertised.count ||
-		      !time_before(jiffies, s->candidate_until) ||
-		      !ipv6_addr_equal(&s->candidate.peer, &hdr->saddr))) ||
-	    !ipv6_addr_equal(&path.local, &hdr->daddr) ||
-	    (path.ifindex && path.ifindex != dif))
+	action = ilnp_rx_path(s, hdr, dif, !!rx);
+	if (action == ILNP_RX_DROP)
 		goto out;
 	list_for_each_entry(f, &s->flows, node) {
 		if (f->sport != th->dest || f->dport != th->source)
@@ -352,9 +378,10 @@ struct sock *ilnp_flow_lookup(struct net *net, struct sk_buff *skb, int dif, int
 		 */
 		if (!sk_fullsock(sk) || sk->sk_family != AF_INET6 ||
 		    READ_ONCE(inet6_sk(sk)->ilnp_session) != s ||
-		    (move && (ilnp_tcp_sum(&hdr->saddr, &hdr->daddr, skb->len,
-					  skb_checksum(skb, 0, skb->len, 0)) ||
-			      ilnp_publish_locked(s, &s->candidate)))) {
+		    (action == ILNP_RX_MOVE &&
+		     (ilnp_tcp_sum(&hdr->saddr, &hdr->daddr, skb->len,
+				   skb_checksum(skb, 0, skb->len, 0)) ||
+		      ilnp_publish_locked(s, &s->candidate)))) {
 			drop = sk;
 			sk = NULL;
 		}

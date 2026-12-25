@@ -176,7 +176,61 @@ static void ilnp_test_ack(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, duplicate);
 }
 
+static enum ilnp_rx_action test_rx_path(struct net *net, struct ipv6hdr *hdr,
+					const struct ilnp_nonce *nonce, int dif)
+{
+	struct ilnp_session *s = ilnp_lookup(net, &hdr->daddr, &hdr->saddr, nonce);
+	enum ilnp_rx_action action;
+
+	if (!s)
+		return ILNP_RX_DROP;
+	spin_lock_bh(&s->lock);
+	action = ilnp_rx_path(s, hdr, dif, !!nonce);
+	spin_unlock_bh(&s->lock);
+	ilnp_put(s);
+	return action;
+}
+
+static void ilnp_test_reordering(struct kunit *test)
+{
+	struct net *net = ilnp_test_net(test);
+	struct ilnp_path path = { .ifindex = 1 };
+	struct ilnp_session *s;
+	struct ipv6hdr hdr = {};
+
+	path.local.s6_addr[15] = 1;
+	path.peer.s6_addr[15] = 2;
+	hdr.daddr = path.local;
+	hdr.saddr = path.peer;
+	s = test_begin(test, net, &path);
+	KUNIT_ASSERT_EQ(test, ilnp_confirm(s, &test_rx), 0);
+	KUNIT_EXPECT_EQ(test, test_rx_path(net, &hdr, NULL, 1), ILNP_RX_DELIVER);
+	KUNIT_EXPECT_EQ(test, test_rx_path(net, &hdr, NULL, 2), ILNP_RX_DROP);
+
+	hdr.saddr.s6_addr[0] = 0x20;
+	KUNIT_EXPECT_EQ(test, test_rx_path(net, &hdr, NULL, 1), ILNP_RX_DROP);
+	KUNIT_EXPECT_EQ(test, test_rx_path(net, &hdr, &test_tx, 1), ILNP_RX_DROP);
+	KUNIT_EXPECT_EQ(test, test_rx_path(net, &hdr, &test_rx, 1), ILNP_RX_DELIVER);
+	ilnp_read_path(s, &path);
+	KUNIT_EXPECT_EQ(test, path.peer.s6_addr[0], 0);
+	KUNIT_EXPECT_EQ(test, path.generation, 1);
+
+	spin_lock_bh(&s->lock);
+	s->advertised.count = 1;
+	s->candidate = path;
+	s->candidate.peer = hdr.saddr;
+	s->candidate_until = jiffies + 60 * HZ;
+	spin_unlock_bh(&s->lock);
+	KUNIT_EXPECT_EQ(test, test_rx_path(net, &hdr, &test_rx, 1), ILNP_RX_MOVE);
+	spin_lock_bh(&s->lock);
+	s->candidate_until = jiffies;
+	spin_unlock_bh(&s->lock);
+	KUNIT_EXPECT_EQ(test, test_rx_path(net, &hdr, &test_rx, 1), ILNP_RX_DELIVER);
+	KUNIT_EXPECT_EQ(test, test_rx_path(net, &hdr, NULL, 1), ILNP_RX_DROP);
+}
+
 static struct kunit_case ilnp_cases[] = {
+	KUNIT_CASE(ilnp_test_reordering),
 	KUNIT_CASE(ilnp_test_ack),
 	KUNIT_CASE(ilnp_test_wire),
 	KUNIT_CASE(ilnp_test_isolation),
