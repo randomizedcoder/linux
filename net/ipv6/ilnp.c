@@ -176,24 +176,30 @@ fail:
 	return ERR_PTR(err);
 }
 
-int ilnp_confirm(struct ilnp_session *s, const struct ilnp_nonce *rx)
+static int ilnp_confirm_locked(struct ilnp_session *s, const struct ilnp_nonce *rx,
+			       unsigned long now)
 {
 	struct ilnp_net *in = s->owner;
-	int err = 0;
+
+	lockdep_assert_held(&in->lock);
+	if (s->rx.len)
+		return -EALREADY;
+	if (in->stopping || list_empty(&s->node) || time_after_eq(now, s->expires))
+		return -ETIMEDOUT;
+	s->rx = *rx;
+	in->pending--;
+	return 0;
+}
+
+int ilnp_confirm(struct ilnp_session *s, const struct ilnp_nonce *rx)
+{
+	int err;
 
 	if (!valid_nonce(rx))
 		return -EINVAL;
-	spin_lock_bh(&in->lock);
-	if (s->rx.len)
-		err = -EALREADY;
-	else if (in->stopping || list_empty(&s->node) ||
-		 time_after_eq(jiffies, s->expires))
-		err = -ETIMEDOUT;
-	else {
-		s->rx = *rx;
-		in->pending--;
-	}
-	spin_unlock_bh(&in->lock);
+	spin_lock_bh(&s->owner->lock);
+	err = ilnp_confirm_locked(s, rx, jiffies);
+	spin_unlock_bh(&s->owner->lock);
 	return err;
 }
 
@@ -320,7 +326,7 @@ enum ilnp_rx_action {
  */
 static enum ilnp_rx_action ilnp_rx_path(struct ilnp_session *s,
 					const struct ipv6hdr *hdr, int dif,
-					bool has_nonce)
+					bool has_nonce, unsigned long now)
 {
 	struct ilnp_path path;
 
@@ -333,7 +339,7 @@ static enum ilnp_rx_action ilnp_rx_path(struct ilnp_session *s,
 		return ILNP_RX_DELIVER;
 	if (!has_nonce || s->mobile)
 		return ILNP_RX_DROP;
-	if (s->advertised.count && time_before(jiffies, s->candidate_until) &&
+	if (s->advertised.count && time_before(now, s->candidate_until) &&
 	    ipv6_addr_equal(&s->candidate.peer, &hdr->saddr))
 		return ILNP_RX_MOVE;
 	return ILNP_RX_DELIVER;
@@ -363,7 +369,7 @@ struct sock *ilnp_flow_lookup(struct net *net, struct sk_buff *skb, int dif, int
 	if (!s)
 		return NULL;
 	spin_lock_bh(&s->lock);
-	action = ilnp_rx_path(s, hdr, dif, !!rx);
+	action = ilnp_rx_path(s, hdr, dif, !!rx, jiffies);
 	if (action == ILNP_RX_DROP)
 		goto out;
 	list_for_each_entry(f, &s->flows, node) {
@@ -496,12 +502,44 @@ static bool ilnp_sets_equal(const struct ilnp_update *a,
 	return true;
 }
 
+static bool ilnp_prepare_update(struct ilnp_session *s, const struct ilnp_update *lu,
+				const struct ilnp_path *next, u64 generation,
+				unsigned long now)
+{
+	lockdep_assert_held(&s->lock);
+	if (ilnp_sets_equal(lu, &s->advertised)) {
+		s->pending.count = 0;
+		return false;
+	}
+	if (!ilnp_sets_equal(lu, &s->pending) ||
+	    s->candidate.ifindex != next->ifindex ||
+	    s->candidate.generation != next->generation ||
+	    s->pending_generation != generation) {
+		s->pending_generation = generation;
+		s->pending = *lu;
+		s->candidate = *next;
+		s->attempts = 0;
+	} else if (time_before(now, s->retry_at)) {
+		return false;
+	}
+	if (s->attempts >= 5) {
+		if (s->attempts == 5)
+			pr_info_ratelimited("ILNP locator update timed out\n");
+		s->attempts = 6;
+		return false;
+	}
+	s->attempts++;
+	s->retry_at = now + HZ;
+	return true;
+}
+
 static void ilnp_poll(struct net *net, struct ilnp_session *s)
 {
 	u64 generation = atomic64_read(&s->owner->address_generation);
 	struct ilnp_update lu;
 	struct ilnp_path active, next;
 	struct dst_entry *dst;
+	bool send;
 	struct flowi6 fl = {
 		.flowi6_proto = IPPROTO_TCP,
 	};
@@ -518,37 +556,12 @@ static void ilnp_poll(struct net *net, struct ilnp_session *s)
 	dst_release(dst);
 
 	spin_lock_bh(&s->lock);
-	if (generation != atomic64_read(&s->owner->address_generation) ||
-	    list_empty(&s->flows))
-		goto unlock;
-	if (ilnp_sets_equal(&lu, &s->advertised)) {
-		s->pending.count = 0;
-		goto unlock;
-	}
-	if (!ilnp_sets_equal(&lu, &s->pending) ||
-	    s->candidate.ifindex != next.ifindex ||
-	    s->candidate.generation != next.generation ||
-	    s->pending_generation != generation) {
-		s->pending_generation = generation;
-		s->pending = lu;
-		s->candidate = next;
-		s->attempts = 0;
-	} else if (time_before(jiffies, s->retry_at)) {
-		goto unlock;
-	}
-	if (s->attempts >= 5) {
-		if (s->attempts == 5)
-			pr_info_ratelimited("ILNP locator update timed out\n");
-		s->attempts = 6;
-		goto unlock;
-	}
-	s->attempts++;
-	s->retry_at = jiffies + HZ;
+	send = generation == atomic64_read(&s->owner->address_generation) &&
+	       !list_empty(&s->flows) &&
+	       ilnp_prepare_update(s, &lu, &next, generation, jiffies);
 	spin_unlock_bh(&s->lock);
-	ilnp_send_lu(net, &active, &s->tx, &lu);
-	return;
-unlock:
-	spin_unlock_bh(&s->lock);
+	if (send)
+		ilnp_send_lu(net, &active, &s->tx, &lu);
 }
 
 static bool ilnp_ack_matches(struct ilnp_session *s, const struct ilnp_update *lu)
@@ -575,17 +588,61 @@ static bool ilnp_address_ready(struct net *net, const struct ilnp_path *path)
 	return ready;
 }
 
+static bool ilnp_commit_ack(struct ilnp_session *s, const struct ilnp_update *lu)
+{
+	lockdep_assert_held(&s->lock);
+	if (!ilnp_ack_matches(s, lu) ||
+	    !ilnp_address_ready(s->owner->net, &s->candidate) ||
+	    ilnp_publish_locked(s, &s->candidate))
+		return false;
+	s->advertised = *lu;
+	s->pending.count = 0;
+	return true;
+}
+
+/* Accepting an offer authorizes a future move, without changing the reply path. */
+static bool ilnp_accept_offer(struct ilnp_session *s, const struct ilnp_update *lu,
+			      const struct in6_addr *source, unsigned long now)
+{
+	struct ilnp_path path;
+	int i, best = 0;
+
+	lockdep_assert_held(&s->lock);
+	ilnp_read_path(s, &path);
+	if (s->mobile || !ipv6_addr_equal(&path.peer, source))
+		return false;
+	for (i = 0; i < lu->count; i++) {
+		struct in6_addr address = path.peer;
+		int j;
+
+		memcpy(address.s6_addr, &lu->locators[i].prefix, 8);
+		if (!lu->locators[i].lifetime || ipv6_addr_is_multicast(&address) ||
+		    ipv6_addr_type(&address) & IPV6_ADDR_LINKLOCAL)
+			return false;
+		for (j = 0; j < i; j++)
+			if (lu->locators[j].prefix == lu->locators[i].prefix)
+				return false;
+		if (lu->locators[i].preference < lu->locators[best].preference)
+			best = i;
+	}
+	s->advertised = *lu;
+	s->candidate = path;
+	memcpy(s->candidate.peer.s6_addr, &lu->locators[best].prefix, 8);
+	s->candidate_until = now + lu->locators[best].lifetime * HZ;
+	return true;
+}
+
 void ilnp_receive_lu(struct net *net, struct sk_buff *skb)
 {
 	u8 data[8 + ILNP_MAX_LOCATORS * 12];
 	const struct ipv6hdr *hdr = ipv6_hdr(skb);
-	struct ilnp_path path, reply;
+	struct ilnp_path path;
 	u16 off = IP6CB(skb)->ilnp_nonce;
 	const u8 *tlv = skb_network_header(skb) + off;
 	struct ilnp_session *s;
 	struct ilnp_update lu;
 	struct ilnp_nonce rx;
-	int i, best = 0;
+	bool reply = false;
 
 	if (!off || skb->len > sizeof(data) - 8 ||
 	    ilnp_parse_nonce(tlv, tlv[1] + 2, &rx) ||
@@ -596,53 +653,20 @@ void ilnp_receive_lu(struct net *net, struct sk_buff *skb)
 	if (!s)
 		return;
 	ilnp_read_path(s, &path);
+	if (!ipv6_addr_equal(&path.peer, &hdr->saddr))
+		goto out;
+	spin_lock_bh(&s->lock);
 	if (lu.operation == 2) {
-		if (!ipv6_addr_equal(&path.peer, &hdr->saddr))
-			goto out;
-		spin_lock_bh(&s->lock);
-		if (!ilnp_ack_matches(s, &lu)) {
-			spin_unlock_bh(&s->lock);
-			goto out;
-		}
-		path = s->candidate;
-		if (ilnp_address_ready(net, &path) &&
-		    !ilnp_publish_locked(s, &path)) {
-			s->advertised = lu;
-			s->pending.count = 0;
-		}
-		spin_unlock_bh(&s->lock);
+		if (ilnp_commit_ack(s, &lu) && IS_ENABLED(CONFIG_IPV6_ILNP_KUNIT_TEST))
+			pr_info("ILNP committed local=%pI6c advertised=%u pending=%u\n",
+				&s->candidate.local, s->advertised.count, s->pending.count);
 	} else {
-		if (READ_ONCE(s->mobile) || !ipv6_addr_equal(&path.peer, &hdr->saddr))
-			goto out;
-		for (i = 0; i < lu.count; i++) {
-			struct in6_addr address = path.peer;
-			int j;
-
-			memcpy(address.s6_addr, &lu.locators[i].prefix, 8);
-			if (!lu.locators[i].lifetime || ipv6_addr_is_multicast(&address) ||
-			    ipv6_addr_type(&address) & IPV6_ADDR_LINKLOCAL)
-				goto out;
-			for (j = 0; j < i; j++)
-				if (lu.locators[j].prefix == lu.locators[i].prefix)
-					goto out;
-			if (lu.locators[i].preference < lu.locators[best].preference)
-				best = i;
-		}
-		reply = path;
-		reply.peer = hdr->saddr;
-		spin_lock_bh(&s->lock);
-		ilnp_read_path(s, &path);
-		if (!ipv6_addr_equal(&path.peer, &reply.peer)) {
-			spin_unlock_bh(&s->lock);
-			goto out;
-		}
-		s->advertised = lu;
-		s->candidate = path;
-		memcpy(s->candidate.peer.s6_addr, &lu.locators[best].prefix, 8);
-		s->candidate_until = jiffies + lu.locators[best].lifetime * HZ;
-		spin_unlock_bh(&s->lock);
+		reply = ilnp_accept_offer(s, &lu, &hdr->saddr, jiffies);
+	}
+	spin_unlock_bh(&s->lock);
+	if (reply) {
 		lu.operation = 2;
-		ilnp_send_lu(net, &reply, &s->tx, &lu);
+		ilnp_send_lu(net, &path, &s->tx, &lu);
 	}
 out:
 	ilnp_put(s);
