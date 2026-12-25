@@ -11,6 +11,7 @@
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <endian.h>
 #include <fcntl.h>
 #include <sched.h>
 #include <errno.h>
@@ -32,6 +33,32 @@ static void check(int rc, const char *label)
 }
 
 static int peer_size;
+
+/* The first eight bytes number every record, including unmarked ticks. */
+struct record {
+	uint64_t seq;
+	char payload[56];
+};
+
+_Static_assert(sizeof(struct record) == 64, "unexpected record layout");
+
+static uint64_t records;
+static uint64_t digest = UINT64_C(14695981039346656037);
+
+static void account(const struct record *frame)
+{
+	const unsigned char *bytes = (const unsigned char *)frame;
+	size_t i;
+
+	if (be64toh(frame->seq) != records + 1)
+		error(1, 0, "unexpected record sequence");
+	records++;
+	/* FNV-1a over all received bytes, including sequence and padding. */
+	for (i = 0; i < sizeof(*frame); i++) {
+		digest ^= bytes[i];
+		digest *= UINT64_C(1099511628211);
+	}
+}
 
 static void query(int fd, int size)
 {
@@ -75,6 +102,10 @@ static void query(int fd, int size)
 		(unsigned long long)cookie, size, src, dst, peer_size,
 		(long long)(last ? stamp - last : 0),
 		ntohs(local.sin6_port), ntohs(peer.sin6_port));
+	if (records)
+		fprintf(stderr, "stream cookie=%llu records=%llu fnv64=%016llx\n",
+			(unsigned long long)cookie, (unsigned long long)records,
+			(unsigned long long)digest);
 	last = stamp;
 }
 
@@ -90,8 +121,11 @@ static int nonce_size(const char *arg)
 	return strcmp(arg, "4") ? strcmp(arg, "12") ? 0 : 12 : 4;
 }
 
-static void transfer(int fd, char *buf, size_t len, int send_data)
+static void transfer(int fd, struct record *frame, int send_data)
 {
+	size_t len = sizeof(*frame);
+	char *buf = (char *)frame;
+
 	while (len) {
 		ssize_t n = send_data ? send(fd, buf, len, MSG_NOSIGNAL) :
 					recv(fd, buf, len, 0);
@@ -321,7 +355,8 @@ int main(int argc, char **argv)
 {
 	struct sockaddr_in6 addr = { .sin6_family = AF_INET6,
 				    .sin6_port = htons(9002) };
-	char frame[64], echo[64], *slash;
+	struct record frame, echo;
+	char *slash;
 	int size, fd, udp, one = 1;
 
 	if ((argc == 2 || argc == 5) && !strcmp(argv[1], "abi")) {
@@ -372,9 +407,10 @@ int main(int argc, char **argv)
 		check(child, "accept");
 		close(fd);
 		for (;;) {
-			transfer(child, frame, sizeof(frame), 0);
+			transfer(child, &frame, 0);
+			account(&frame);
 			query(child, size);
-			transfer(child, frame, sizeof(frame), 1);
+			transfer(child, &frame, 1);
 		}
 	}
 	if (strcmp(argv[1], "client"))
@@ -388,20 +424,22 @@ int main(int argc, char **argv)
 		int ready = poll(&input, 1, 100);
 
 		check(ready, "poll");
-		memset(frame, 0, sizeof(frame));
-		if (ready && !fgets(frame, sizeof(frame), stdin))
+		memset(&frame, 0, sizeof(frame));
+		frame.seq = htobe64(records + 1);
+		if (ready && !fgets(frame.payload, sizeof(frame.payload), stdin))
 			break;
-		if (!strcmp(frame, "pause\n")) {
+		if (!strcmp(frame.payload, "pause\n")) {
 			puts("paused");
 			pause();
 		}
-		transfer(fd, frame, sizeof(frame), 1);
-		transfer(fd, echo, sizeof(echo), 0);
-		if (memcmp(frame, echo, sizeof(frame)))
+		transfer(fd, &frame, 1);
+		transfer(fd, &echo, 0);
+		if (memcmp(&frame, &echo, sizeof(frame)))
 			error(1, 0, "echo mismatch");
+		account(&echo);
 		query(fd, size);
 		if (ready)
-			fputs(frame, stdout);
+			fputs(frame.payload, stdout);
 	}
 	close(fd);
 	return 0;
