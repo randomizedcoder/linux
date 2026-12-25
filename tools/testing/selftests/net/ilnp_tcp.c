@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Run once per guest: ilnp_tcp server|client <server IPv6 address> 4|12 [9002|9003].
- * Client stdin carries one marker per line. Query both sockets on every
- * echo. IPV6_ILNP_STRICT takes an int nonce length, IPV6_ILNP_INFO returns
- * a native-endian status pair and the two current network-order addresses.
+/* Run once per guest: ilnp_tcp server|client <server IPv6 address> SIZE [9002|9003].
+ * SIZE is 4 or 12, or LOCAL/PEER such as 4/12 when the peer sends the other
+ * length. Client stdin carries one marker per line. Query both sockets on
+ * every echo. IPV6_ILNP_STRICT takes an int nonce length, IPV6_ILNP_INFO
+ * returns a native-endian status pair, the two current network-order
+ * addresses and the peer's nonce length.
  */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -23,6 +25,8 @@ static void check(int rc, const char *label)
 		error(1, errno, "%s", label);
 }
 
+static int peer_size;
+
 static void query(int fd, int size)
 {
 	static uint64_t initial;
@@ -38,7 +42,8 @@ static void query(int fd, int size)
 	uint64_t cookie;
 
 	check(getsockopt(fd, IPPROTO_IPV6, IPV6_ILNP_INFO, &info, &len), "info");
-	if (len != sizeof(info) || !info.negotiated || info.nonce_size != size)
+	if (len != sizeof(info) || !info.negotiated || info.nonce_size != size ||
+	    info.peer_nonce_size != peer_size)
 		error(1, 0, "strict negotiation failed");
 	len = sizeof(cookie);
 	check(getsockopt(fd, SOL_SOCKET, SO_COOKIE, &cookie, &len), "cookie");
@@ -60,8 +65,8 @@ static void query(int fd, int size)
 	if (!inet_ntop(AF_INET6, &info.local, src, sizeof(src)) ||
 	    !inet_ntop(AF_INET6, &info.peer, dst, sizeof(dst)))
 		error(1, errno, "inet_ntop");
-	fprintf(stderr, "cookie=%llu nonce_size=%d local=%s peer=%s gap_us=%lld ports=%u,%u\n",
-		(unsigned long long)cookie, size, src, dst,
+	fprintf(stderr, "cookie=%llu nonce_size=%d local=%s peer=%s peer_nonce_size=%d gap_us=%lld ports=%u,%u\n",
+		(unsigned long long)cookie, size, src, dst, peer_size,
 		(long long)(last ? stamp - last : 0),
 		ntohs(local.sin6_port), ntohs(peer.sin6_port));
 	last = stamp;
@@ -72,6 +77,11 @@ static void expect_error(int fd, int size, int expected)
 	if (!setsockopt(fd, IPPROTO_IPV6, IPV6_ILNP_STRICT, &size, sizeof(size)) ||
 	    errno != expected)
 		error(1, errno, "expected strict mode errno %d", expected);
+}
+
+static int nonce_size(const char *arg)
+{
+	return strcmp(arg, "4") ? strcmp(arg, "12") ? 0 : 12 : 4;
 }
 
 static void transfer(int fd, char *buf, size_t len, int send_data)
@@ -91,18 +101,23 @@ int main(int argc, char **argv)
 {
 	struct sockaddr_in6 addr = { .sin6_family = AF_INET6,
 				    .sin6_port = htons(9002) };
-	char frame[64], echo[64];
+	char frame[64], echo[64], *slash;
 	int size, fd, udp, one = 1;
 
-	if ((argc != 4 && argc != 5) || inet_pton(AF_INET6, argv[2], &addr.sin6_addr) != 1 ||
-	    (strcmp(argv[3], "4") && strcmp(argv[3], "12")))
+	if ((argc != 4 && argc != 5) || inet_pton(AF_INET6, argv[2], &addr.sin6_addr) != 1)
+		return 2;
+	slash = strchr(argv[3], '/');
+	if (slash)
+		*slash++ = '\0';
+	size = nonce_size(argv[3]);
+	peer_size = slash ? nonce_size(slash) : size;
+	if (!size || !peer_size)
 		return 2;
 	if (argc == 5) {
 		if (strcmp(argv[4], "9002") && strcmp(argv[4], "9003"))
 			return 2;
 		addr.sin6_port = htons(atoi(argv[4]));
 	}
-	size = atoi(argv[3]);
 	setbuf(stdout, NULL);
 	udp = socket(AF_INET6, SOCK_DGRAM, 0);
 	check(udp, "udp");

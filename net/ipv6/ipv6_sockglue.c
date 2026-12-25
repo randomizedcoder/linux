@@ -1041,6 +1041,7 @@ int do_ipv6_getsockopt(struct sock *sk, int level, int optname,
 			ilnp_read_path(np->ilnp_session, &path);
 			info.local = path.local;
 			info.peer = path.peer;
+			info.peer_nonce_size = np->ilnp.rx.len;
 			info.negotiated = 1;
 		}
 		sockopt_release_sock(sk);
