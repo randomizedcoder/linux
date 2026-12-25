@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <kunit/test.h>
+#include <net/checksum.h>
 #include <linux/user_namespace.h>
 
 KUNIT_DEFINE_ACTION_WRAPPER(ilnp_test_net_put, put_net, struct net *);
@@ -92,7 +93,54 @@ static void ilnp_test_limit(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, count, ILNP_MAX_PENDING - 1);
 }
 
+static void ilnp_test_wire(struct kunit *test)
+{
+	const struct in6_addr src = { .s6_addr32 = {
+		cpu_to_be32(0x20010db8), cpu_to_be32(0x00100001),
+		cpu_to_be32(0x00144fff), cpu_to_be32(0xff20ee65) } };
+	const struct in6_addr dst = { .s6_addr32 = {
+		cpu_to_be32(0x20010db8), cpu_to_be32(0x11401000),
+		cpu_to_be32(0x00144fff), cpu_to_be32(0xff20ee64) } };
+	const u8 update[] = {
+		156, 0, 0x3c, 0xa9, 1, 1, 0, 0,
+		0x20, 1, 0x0d, 0xb8, 0, 0x10, 0, 1, 0, 10, 0, 60 };
+	const u8 ack[] = {
+		156, 0, 0x0d, 0xa1, 2, 2, 0, 0,
+		0x20, 1, 0x0d, 0xb8, 0, 0x10, 0, 1, 0, 10, 0, 60,
+		0x20, 1, 0x0d, 0xb8, 0, 0x10, 0, 0, 0, 20, 0, 30 };
+	const u8 syn[] = {
+		0x23, 0x28, 0x23, 0x29, 0, 0, 0, 1, 0, 0, 0, 0,
+		0x50, 2, 0x10, 0, 0xde, 0x5d, 0, 0 };
+	struct ilnp_update lu;
+	struct ilnp_nonce nonce;
+	u8 buf[32];
+
+	KUNIT_ASSERT_EQ(test, ilnp_parse_update(update, 20, &lu, &src, &dst), 0);
+	KUNIT_EXPECT_EQ(test, lu.locators[0].preference, 10);
+	KUNIT_EXPECT_EQ(test, ilnp_write_update(buf, 32, &lu, &src, &dst), 20);
+	KUNIT_EXPECT_MEMEQ(test, buf, update, 20);
+	KUNIT_ASSERT_EQ(test, ilnp_parse_update(ack, 32, &lu, &src, &dst), 0);
+	KUNIT_EXPECT_EQ(test, lu.locators[1].lifetime, 30);
+	KUNIT_EXPECT_EQ(test, ilnp_write_update(buf, 32, &lu, &src, &dst), 32);
+	KUNIT_EXPECT_MEMEQ(test, buf, ack, 32);
+	KUNIT_EXPECT_EQ(test, ilnp_parse_update(buf, 31, &lu, &src, &dst), -EINVAL);
+	buf[2] ^= 1;
+	KUNIT_EXPECT_EQ(test, ilnp_parse_update(buf, 32, &lu, &src, &dst), -EBADMSG);
+	buf[4] = 0;
+	KUNIT_EXPECT_EQ(test, ilnp_parse_update(buf, 8, &lu, &src, &dst), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ilnp_write_nonce(buf, 32, 6, &test_tx), 8);
+	KUNIT_EXPECT_EQ(test, ilnp_parse_nonce(buf + 2, 6, &nonce), 0);
+	KUNIT_EXPECT_EQ(test, nonce.len, 4);
+	KUNIT_EXPECT_EQ(test, ilnp_write_nonce(buf, 32, 58, &test_rx), 16);
+	KUNIT_EXPECT_EQ(test, ilnp_parse_nonce(buf + 2, 14, &nonce), 0);
+	KUNIT_EXPECT_EQ(test, nonce.len, 12);
+	KUNIT_EXPECT_EQ(test, ilnp_parse_nonce(buf + 2, 13, &nonce), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ilnp_tcp_sum(&src, &dst, sizeof(syn),
+					  csum_partial(syn, sizeof(syn), 0)), 0);
+}
+
 static struct kunit_case ilnp_cases[] = {
+	KUNIT_CASE(ilnp_test_wire),
 	KUNIT_CASE(ilnp_test_isolation),
 	KUNIT_CASE(ilnp_test_limit),
 	{}

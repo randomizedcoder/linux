@@ -167,6 +167,9 @@ struct inet6_skb_parm {
 #endif
 	__u16			frag_max_size;
 	__u16			srhoff;
+#ifdef CONFIG_IPV6_ILNP
+	__u16			ilnp_nonce; /* TLV offset from network header */
+#endif
 
 #define IP6SKB_XFRM_TRANSFORMED	1
 #define IP6SKB_FORWARDED	2

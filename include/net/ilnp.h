@@ -30,4 +30,28 @@ void ilnp_put(struct ilnp_session *session);
 void ilnp_read_path(struct ilnp_session *session, struct ilnp_path *path);
 int ilnp_replace_path(struct ilnp_session *session, const struct ilnp_path *path);
 
+#define ILNP_NONCE_OPT 0x8b
+#define ILNP_LU_TYPE 156
+#define ILNP_MAX_LOCATORS 4
+
+struct ilnp_locator {
+	__be64 prefix;
+	u16 preference;
+	u16 lifetime;
+};
+
+struct ilnp_update {
+	u8 count;
+	u8 operation;
+	struct ilnp_locator locators[ILNP_MAX_LOCATORS];
+};
+
+int ilnp_write_nonce(u8 *dst, size_t len, u8 proto, const struct ilnp_nonce *nonce);
+int ilnp_parse_nonce(const u8 *tlv, size_t len, struct ilnp_nonce *nonce);
+int ilnp_write_update(u8 *dst, size_t len, const struct ilnp_update *update,
+		      const struct in6_addr *src, const struct in6_addr *dest);
+int ilnp_parse_update(const u8 *data, size_t len, struct ilnp_update *update,
+		      const struct in6_addr *src, const struct in6_addr *dest);
+__sum16 ilnp_tcp_sum(const struct in6_addr *src, const struct in6_addr *dest,
+		     unsigned int len, __wsum sum);
 #endif

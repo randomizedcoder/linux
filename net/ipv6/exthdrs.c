@@ -33,6 +33,7 @@
 #include <net/snmp.h>
 
 #include <net/ipv6.h>
+#include <net/ilnp.h>
 #include <net/protocol.h>
 #include <net/transp_v6.h>
 #include <net/rawv6.h>
@@ -195,6 +196,14 @@ static bool ip6_parse_tlv(bool hopbyhop,
 				}
 			} else {
 				switch (nh[off]) {
+#ifdef CONFIG_IPV6_ILNP
+				case ILNP_NONCE_OPT:
+					if (off > U16_MAX || IP6CB(skb)->ilnp_nonce ||
+					    ilnp_parse_nonce(nh + off, optlen, NULL))
+						goto bad;
+					IP6CB(skb)->ilnp_nonce = off;
+					break;
+#endif
 #if IS_ENABLED(CONFIG_IPV6_MIP6)
 				case IPV6_TLV_HAO:
 					if (!ipv6_dest_hao(skb, off))
