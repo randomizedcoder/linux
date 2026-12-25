@@ -327,8 +327,10 @@ static int tcp_v6_connect(struct sock *sk, struct sockaddr_unsized *uaddr,
 					 opt->opt_nflen;
 
 #ifdef CONFIG_IPV6_ILNP
-	if (np->ilnp.tx.len)
+	if (np->ilnp.tx.len) {
+		ilnp_reuse_nonce(net, &np->saddr, &sk->sk_v6_daddr, &np->ilnp.tx);
 		icsk->icsk_ext_hdr_len += np->ilnp.tx.len + 4;
+	}
 #endif
 	tp->rx_opt.mss_clamp = IPV6_MIN_MTU - sizeof(struct tcphdr) - sizeof(struct ipv6hdr);
 
@@ -846,6 +848,8 @@ static struct dst_entry *tcp_v6_route_req(const struct sock *sk,
 			return NULL;
 		r6->ilnp.tx.len = tcp_inet6_sk(sk)->ilnp.tx.len;
 		get_random_bytes(r6->ilnp.tx.value, r6->ilnp.tx.len);
+		ilnp_reuse_nonce(sock_net(sk), &ipv6_hdr(skb)->daddr,
+				 &ipv6_hdr(skb)->saddr, &r6->ilnp.tx);
 	}
 #endif
 
@@ -1815,12 +1819,26 @@ INDIRECT_CALLABLE_SCOPE int tcp_v6_rcv(struct sk_buff *skb)
 		goto discard_it;
 
 #ifdef CONFIG_IPV6_ILNP
-	if (IP6CB(skb)->ilnp_nonce) {
+	sk = ilnp_flow_lookup(net, skb, dif, sdif);
+	if (sk || IP6CB(skb)->ilnp_nonce) {
 		hdr = ipv6_hdr(skb);
 		if (ilnp_tcp_sum(&hdr->saddr, &hdr->daddr, skb->len,
-				 skb_checksum(skb, 0, skb->len, 0)))
+				 skb_checksum(skb, 0, skb->len, 0))) {
+			if (sk) {
+				sock_put(sk);
+				sk = NULL;
+			}
 			goto csum_error;
+		}
 		skb->ip_summed = CHECKSUM_UNNECESSARY;
+		if (sk) {
+			th = tcp_hdr(skb);
+			refcounted = true;
+			if (skb->sk && skb->sk != sk)
+				goto discard_and_relse;
+			skb_orphan(skb);
+			goto process;
+		}
 	} else
 #endif
 	if (skb_checksum_init(skb, IPPROTO_TCP, ip6_compute_pseudo))
@@ -1851,6 +1869,8 @@ lookup:
 		const struct ilnp_handshake *hs = &tcp_inet6_sk(sk)->ilnp;
 		u16 off = IP6CB(skb)->ilnp_nonce;
 
+		if (READ_ONCE(tcp_inet6_sk(sk)->ilnp_session))
+			goto discard_and_relse;
 		if (!!hs->tx.len != !!off)
 			goto discard_and_relse;
 		if (off && hs->rx.len) {
@@ -2182,12 +2202,7 @@ static void tcp6_destruct_sock(struct sock *sk)
 #ifdef CONFIG_IPV6_ILNP
 static void tcp_v6_ilnp_destroy(struct sock *sk)
 {
-	struct ipv6_pinfo *np = tcp_inet6_sk(sk);
-
-	if (np->ilnp_session) {
-		ilnp_put(np->ilnp_session);
-		np->ilnp_session = NULL;
-	}
+	ilnp_detach(sk);
 	tcp_v4_destroy_sock(sk);
 }
 #endif

@@ -16,6 +16,7 @@
 #include <linux/slab.h>
 
 #include <net/addrconf.h>
+#include <net/tcp.h>
 #include <net/inet_connection_sock.h>
 #include <net/inet_ecn.h>
 #include <net/inet_hashtables.h>
@@ -65,6 +66,9 @@ struct dst_entry *inet6_csk_route_socket(struct sock *sk,
 	struct ipv6_pinfo *np = inet6_sk(sk);
 	struct in6_addr *final_p;
 	struct dst_entry *dst;
+#ifdef CONFIG_IPV6_ILNP
+	struct ilnp_path path;
+#endif
 
 	memset(fl6, 0, sizeof(*fl6));
 	fl6->flowi6_proto = sk->sk_protocol;
@@ -76,6 +80,15 @@ struct dst_entry *inet6_csk_route_socket(struct sock *sk,
 	if (sk->sk_protocol == IPPROTO_TCP)
 		ip6_ecmp_set_mp_hash(sock_net(sk), fl6, sk->sk_txhash);
 	fl6->flowi6_oif = sk->sk_bound_dev_if;
+#ifdef CONFIG_IPV6_ILNP
+	if (np->ilnp_session) {
+		ilnp_read_path(np->ilnp_session, &path);
+		fl6->saddr = path.local;
+		fl6->daddr = path.peer;
+		if (path.ifindex)
+			fl6->flowi6_oif = path.ifindex;
+	}
+#endif
 	fl6->flowi6_mark = sk->sk_mark;
 	fl6->fl6_sport = inet->inet_sport;
 	fl6->fl6_dport = inet->inet_dport;
@@ -88,6 +101,18 @@ struct dst_entry *inet6_csk_route_socket(struct sock *sk,
 
 	dst = ip6_dst_lookup_flow(sock_net(sk), sk, fl6, final_p);
 
+#ifdef CONFIG_IPV6_ILNP
+	if (!IS_ERR(dst) && np->ilnp_session) {
+		struct ilnp_path latest;
+
+		ilnp_read_path(np->ilnp_session, &latest);
+		if (latest.generation != path.generation) {
+			dst_release(dst);
+			return ERR_PTR(-EAGAIN);
+		}
+		np->ilnp_generation = path.generation;
+	}
+#endif
 	if (!IS_ERR(dst))
 		ip6_dst_store(sk, dst, false, false);
 
@@ -101,6 +126,15 @@ int inet6_csk_xmit(struct sock *sk, struct sk_buff *skb, struct flowi *fl_unused
 	struct dst_entry *dst;
 	int res;
 
+#ifdef CONFIG_IPV6_ILNP
+	if (np->ilnp_session) {
+		struct ilnp_path active;
+
+		ilnp_read_path(np->ilnp_session, &active);
+		if (np->ilnp_generation != active.generation)
+			sk_dst_reset(sk);
+	}
+#endif
 	dst = __sk_dst_check(sk, np->dst_cookie);
 	if (unlikely(!dst)) {
 		dst = inet6_csk_route_socket(sk, fl6);
@@ -112,7 +146,12 @@ int inet6_csk_xmit(struct sock *sk, struct sk_buff *skb, struct flowi *fl_unused
 			return PTR_ERR(dst);
 		}
 		/* Restore final destination back after routing done */
-		fl6->daddr = sk->sk_v6_daddr;
+#ifdef CONFIG_IPV6_ILNP
+		if (np->ilnp_session)
+			tcp_sync_mss(sk, dst6_mtu(dst));
+		else
+#endif
+			fl6->daddr = sk->sk_v6_daddr;
 	}
 
 	rcu_read_lock();

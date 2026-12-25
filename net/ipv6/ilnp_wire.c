@@ -125,16 +125,26 @@ int ilnp_tcp_establish(struct sock *sk, const struct sk_buff *skb)
 		return -EINVAL;
 	if (np->ilnp_session)
 		return -EALREADY;
-	s = ilnp_begin(sock_net(sk), &path, &np->ilnp.tx);
-	if (IS_ERR(s))
-		return PTR_ERR(s);
-	err = ilnp_confirm(s, &rx);
+	s = ilnp_lookup(sock_net(sk), &path.local, &path.peer, &rx);
+	if (s) {
+		struct ilnp_path active;
+
+		ilnp_read_path(s, &active);
+		err = ilnp_match_tx(s, &np->ilnp.tx) &&
+		      ipv6_addr_equal(&active.peer, &path.peer) ? 0 : -EINVAL;
+	} else {
+		s = ilnp_begin(sock_net(sk), &path, &np->ilnp.tx);
+		if (IS_ERR(s))
+			return PTR_ERR(s);
+		err = ilnp_confirm(s, &rx);
+	}
+	if (!err)
+		err = ilnp_attach(sk, s);
 	if (err) {
 		ilnp_put(s);
 		return err;
 	}
 	np->ilnp.rx = rx;
-	np->ilnp_session = s;
 	return 0;
 }
 
@@ -148,6 +158,17 @@ int ilnp_tcp_xmit(const struct sock *sk, struct sk_buff *skb,
 	};
 	int len;
 
+	if (inet6_sk(sk)->ilnp_session) {
+		struct ilnp_path path;
+
+		ilnp_read_path(inet6_sk(sk)->ilnp_session, &path);
+		if (!ipv6_addr_equal(&fl6->saddr, &path.local) ||
+		    !ipv6_addr_equal(&fl6->daddr, &path.peer) ||
+		    inet6_sk(sk)->ilnp_generation != path.generation) {
+			kfree_skb(skb);
+			return -EAGAIN;
+		}
+	}
 	len = ilnp_write_nonce(header, sizeof(header), IPPROTO_TCP, nonce);
 	if (len < 0 || skb_is_gso(skb) || skb->ip_summed != CHECKSUM_PARTIAL) {
 		kfree_skb(skb);

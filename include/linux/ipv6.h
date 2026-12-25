@@ -305,6 +305,8 @@ struct ipv6_pinfo {
 #ifdef CONFIG_IPV6_ILNP
 	struct ilnp_handshake ilnp;
 	struct ilnp_session *ilnp_session;
+	struct ilnp_flow *ilnp_flow;
+	u64 ilnp_generation;
 #endif
 };
 

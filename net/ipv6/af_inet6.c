@@ -46,6 +46,7 @@
 #include <net/ping.h>
 #include <net/protocol.h>
 #include <net/inet_common.h>
+#include <net/inet6_connection_sock.h>
 #include <net/route.h>
 #include <net/transp_v6.h>
 #include <net/ip6_route.h>
@@ -801,6 +802,15 @@ int inet6_sk_rebuild_header(struct sock *sk)
 	struct dst_entry *dst;
 	struct flowi6 *fl6;
 
+#ifdef CONFIG_IPV6_ILNP
+	if (np->ilnp_session) {
+		dst = inet6_csk_route_socket(sk, &inet->cork.fl.u.ip6);
+		if (IS_ERR(dst))
+			return PTR_ERR(dst);
+		tcp_sync_mss(sk, dst6_mtu(dst));
+		return 0;
+	}
+#endif
 	dst = __sk_dst_check(sk, np->dst_cookie);
 	if (dst)
 		return 0;
