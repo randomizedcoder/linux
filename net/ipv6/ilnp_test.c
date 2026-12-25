@@ -139,7 +139,45 @@ static void ilnp_test_wire(struct kunit *test)
 					  csum_partial(syn, sizeof(syn), 0)), 0);
 }
 
+static void ilnp_test_ack(struct kunit *test)
+{
+	struct net *net = ilnp_test_net(test);
+	struct ilnp_path path = {};
+	struct ilnp_session *s = test_begin(test, net, &path);
+	struct ilnp_update lu = {
+		.count = 1,
+		.operation = 1,
+		.locators = { { cpu_to_be64(1), 10, 60 } },
+	};
+	bool valid, late, mismatch, duplicate, recycled;
+
+	spin_lock_bh(&s->lock);
+	s->pending = lu;
+	s->mobile = true;
+	s->attempts = 1;
+	lu.operation = 2;
+	valid = ilnp_ack_matches(s, &lu);
+	lu.locators[0].preference++;
+	mismatch = ilnp_ack_matches(s, &lu);
+	lu.locators[0].preference--;
+	s->attempts = 6;
+	late = ilnp_ack_matches(s, &lu);
+	s->attempts = 1;
+	atomic64_inc(&s->owner->address_generation);
+	recycled = ilnp_ack_matches(s, &lu);
+	s->pending_generation++;
+	s->pending.count = 0;
+	duplicate = ilnp_ack_matches(s, &lu);
+	spin_unlock_bh(&s->lock);
+	KUNIT_EXPECT_TRUE(test, valid);
+	KUNIT_EXPECT_FALSE(test, mismatch);
+	KUNIT_EXPECT_FALSE(test, late);
+	KUNIT_EXPECT_FALSE(test, recycled);
+	KUNIT_EXPECT_FALSE(test, duplicate);
+}
+
 static struct kunit_case ilnp_cases[] = {
+	KUNIT_CASE(ilnp_test_ack),
 	KUNIT_CASE(ilnp_test_wire),
 	KUNIT_CASE(ilnp_test_isolation),
 	KUNIT_CASE(ilnp_test_limit),

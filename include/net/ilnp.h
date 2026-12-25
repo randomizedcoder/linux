@@ -58,6 +58,10 @@ struct sock;
 struct sk_buff;
 struct flowi6;
 
+void ilnp_receive_lu(struct net *net, struct sk_buff *skb);
+int ilnp_send_lu(struct net *net, const struct ilnp_path *path,
+		 const struct ilnp_nonce *tx, const struct ilnp_update *lu);
+
 void ilnp_reuse_nonce(struct net *net, const struct in6_addr *local,
 		      const struct in6_addr *peer, struct ilnp_nonce *tx);
 bool ilnp_match_tx(struct ilnp_session *s, const struct ilnp_nonce *tx);

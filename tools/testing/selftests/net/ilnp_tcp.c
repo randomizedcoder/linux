@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Run once per guest: ilnp_tcp server|client <server IPv6 address> 4|12.
+/* Run once per guest: ilnp_tcp server|client <server IPv6 address> 4|12 [9002|9003].
  * Client stdin carries one marker per line. Query both sockets on every
  * echo. IPV6_ILNP_STRICT takes an int nonce length, IPV6_ILNP_INFO returns
  * a native-endian status pair and the two current network-order addresses.
@@ -9,6 +9,8 @@
 #include <error.h>
 #include <linux/in6.h>
 #include <stdint.h>
+#include <poll.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +26,12 @@ static void check(int rc, const char *label)
 static void query(int fd, int size)
 {
 	static uint64_t initial;
+	static struct sockaddr_in6 local, peer;
+	struct sockaddr_in6 here = {}, there = {};
+	socklen_t slen = sizeof(here);
+	static int64_t last;
+	struct timespec now;
+	int64_t stamp;
 	struct ipv6_ilnp_info info;
 	socklen_t len = sizeof(info);
 	char src[INET6_ADDRSTRLEN], dst[INET6_ADDRSTRLEN];
@@ -36,12 +44,27 @@ static void query(int fd, int size)
 	check(getsockopt(fd, SOL_SOCKET, SO_COOKIE, &cookie, &len), "cookie");
 	if (!cookie || (initial && initial != cookie))
 		error(1, 0, "socket identity changed");
+	check(getsockname(fd, (void *)&here, &slen), "getsockname");
+	slen = sizeof(there);
+	check(getpeername(fd, (void *)&there, &slen), "getpeername");
+	if (initial && (memcmp(&local, &here, sizeof(local)) ||
+			memcmp(&peer, &there, sizeof(peer))))
+		error(1, 0, "application tuple changed");
+	local = here;
+	peer = there;
 	initial = cookie;
+	check(clock_gettime(CLOCK_MONOTONIC, &now), "clock_gettime");
+	stamp = now.tv_sec * 1000000LL + now.tv_nsec / 1000;
+	if (last && stamp - last > 5000000)
+		error(1, 0, "echo gap exceeded five seconds");
 	if (!inet_ntop(AF_INET6, &info.local, src, sizeof(src)) ||
 	    !inet_ntop(AF_INET6, &info.peer, dst, sizeof(dst)))
 		error(1, errno, "inet_ntop");
-	fprintf(stderr, "cookie=%llu nonce_size=%d local=%s peer=%s\n",
-		(unsigned long long)cookie, size, src, dst);
+	fprintf(stderr, "cookie=%llu nonce_size=%d local=%s peer=%s gap_us=%lld ports=%u,%u\n",
+		(unsigned long long)cookie, size, src, dst,
+		(long long)(last ? stamp - last : 0),
+		ntohs(local.sin6_port), ntohs(peer.sin6_port));
+	last = stamp;
 }
 
 static void expect_error(int fd, int size, int expected)
@@ -71,9 +94,14 @@ int main(int argc, char **argv)
 	char frame[64], echo[64];
 	int size, fd, udp, one = 1;
 
-	if (argc != 4 || inet_pton(AF_INET6, argv[2], &addr.sin6_addr) != 1 ||
+	if ((argc != 4 && argc != 5) || inet_pton(AF_INET6, argv[2], &addr.sin6_addr) != 1 ||
 	    (strcmp(argv[3], "4") && strcmp(argv[3], "12")))
 		return 2;
+	if (argc == 5) {
+		if (strcmp(argv[4], "9002") && strcmp(argv[4], "9003"))
+			return 2;
+		addr.sin6_port = htons(atoi(argv[4]));
+	}
 	size = atoi(argv[3]);
 	setbuf(stdout, NULL);
 	udp = socket(AF_INET6, SOCK_DGRAM, 0);
@@ -108,15 +136,24 @@ int main(int argc, char **argv)
 	query(fd, size);
 	puts("connected");
 	for (;;) {
+		struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
+		int ready = poll(&input, 1, 100);
+
+		check(ready, "poll");
 		memset(frame, 0, sizeof(frame));
-		if (!fgets(frame, sizeof(frame), stdin))
+		if (ready && !fgets(frame, sizeof(frame), stdin))
 			break;
+		if (!strcmp(frame, "pause\n")) {
+			puts("paused");
+			pause();
+		}
 		transfer(fd, frame, sizeof(frame), 1);
 		transfer(fd, echo, sizeof(echo), 0);
 		if (memcmp(frame, echo, sizeof(frame)))
 			error(1, 0, "echo mismatch");
 		query(fd, size);
-		fputs(frame, stdout);
+		if (ready)
+			fputs(frame, stdout);
 	}
 	close(fd);
 	return 0;

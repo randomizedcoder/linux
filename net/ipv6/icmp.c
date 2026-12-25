@@ -52,6 +52,7 @@
 #include <net/sock.h>
 
 #include <net/ipv6.h>
+#include <net/ilnp.h>
 #include <net/ip6_checksum.h>
 #include <net/ping.h>
 #include <net/protocol.h>
@@ -121,6 +122,71 @@ static void icmpv6_xmit_unlock(struct sock *sk)
 	sock_net_set(sk, &init_net);
 	spin_unlock(&sk->sk_lock.slock);
 }
+
+#ifdef CONFIG_IPV6_ILNP
+/* Use the existing per-CPU ICMPv6 control socket. No IP address on a TCP
+ * socket is changed to emit an update or its acknowledgement.
+ */
+int ilnp_send_lu(struct net *net, const struct ilnp_path *path,
+		 const struct ilnp_nonce *tx, const struct ilnp_update *lu)
+{
+	u8 header[16] __aligned(8);
+	struct ipv6_txoptions opt = {
+		.dst1opt = (struct ipv6_opt_hdr *)header,
+	};
+	struct flowi6 fl6 = {
+		.flowi6_proto = IPPROTO_ICMPV6,
+		.flowi6_oif = path->ifindex,
+		.saddr = path->local,
+		.daddr = path->peer,
+		.fl6_icmp_type = ILNP_LU_TYPE,
+	};
+	struct dst_entry *dst;
+	struct sk_buff *skb;
+	struct sock *sk;
+	int len, err = -EBUSY;
+
+	len = ilnp_write_nonce(header, sizeof(header), IPPROTO_ICMPV6, tx);
+	if (len < 0)
+		return len;
+	opt.opt_flen = len;
+	local_bh_disable();
+	sk = icmpv6_xmit_lock(net);
+	if (!sk)
+		goto out;
+	fl6.flowi6_uid = sock_net_uid(net, sk);
+	security_sk_classify_flow(sk, flowi6_to_flowi_common(&fl6));
+	dst = ip6_dst_lookup_flow(net, sk, &fl6, NULL);
+	if (IS_ERR(dst)) {
+		err = PTR_ERR(dst);
+		goto unlock;
+	}
+	skb = alloc_skb(MAX_HEADER + 8 + ILNP_MAX_LOCATORS * 12, GFP_ATOMIC);
+	if (!skb) {
+		dst_release(dst);
+		err = -ENOMEM;
+		goto unlock;
+	}
+	skb_reserve(skb, MAX_HEADER);
+	skb_dst_set(skb, dst);
+	skb_reset_transport_header(skb);
+	len = ilnp_write_update(skb->data, skb_tailroom(skb), lu,
+				&fl6.saddr, &fl6.daddr);
+	if (len < 0) {
+		kfree_skb(skb);
+		err = len;
+		goto unlock;
+	}
+	skb_put(skb, len);
+	memset(IP6CB(skb), 0, sizeof(*IP6CB(skb)));
+	err = ip6_xmit(sk, skb, &fl6, 0, &opt, 0, 0);
+unlock:
+	icmpv6_xmit_unlock(sk);
+out:
+	local_bh_enable();
+	return err;
+}
+#endif
 
 /*
  * Figure out, may we reply to this packet with icmp error.
@@ -1179,6 +1245,11 @@ static int icmpv6_rcv(struct sk_buff *skb)
 	ICMP6MSGIN_INC_STATS(dev_net_rcu(dev), idev, type);
 
 	switch (type) {
+#ifdef CONFIG_IPV6_ILNP
+	case ILNP_LU_TYPE:
+		ilnp_receive_lu(net, skb);
+		break;
+#endif
 	case ICMPV6_ECHO_REQUEST:
 		if (!net->ipv6.sysctl.icmpv6_echo_ignore_all)
 			reason = icmpv6_echo_reply(skb);
