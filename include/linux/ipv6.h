@@ -221,8 +221,19 @@ static inline int inet6_sdif(const struct sk_buff *skb)
 	return 0;
 }
 
+#ifdef CONFIG_IPV6_ILNP
+#include <net/ilnp.h>
+struct ilnp_handshake {
+	struct ilnp_nonce tx;
+	struct ilnp_nonce rx;
+};
+#endif
+
 struct tcp6_request_sock {
 	struct tcp_request_sock	  tcp6rsk_tcp;
+#ifdef CONFIG_IPV6_ILNP
+	struct ilnp_handshake ilnp;
+#endif
 };
 
 struct ipv6_mc_socklist;
@@ -291,6 +302,10 @@ struct ipv6_pinfo {
 
 	struct ipv6_mc_socklist	__rcu *ipv6_mc_list;
 	struct ipv6_ac_socklist	*ipv6_ac_list;
+#ifdef CONFIG_IPV6_ILNP
+	struct ilnp_handshake ilnp;
+	struct ilnp_session *ilnp_session;
+#endif
 };
 
 /* We currently use available bits from inet_sk(sk)->inet_flags,

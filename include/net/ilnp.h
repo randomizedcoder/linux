@@ -54,4 +54,12 @@ int ilnp_parse_update(const u8 *data, size_t len, struct ilnp_update *update,
 		      const struct in6_addr *src, const struct in6_addr *dest);
 __sum16 ilnp_tcp_sum(const struct in6_addr *src, const struct in6_addr *dest,
 		     unsigned int len, __wsum sum);
+struct sock;
+struct sk_buff;
+struct flowi6;
+
+int ilnp_tcp_establish(struct sock *sk, const struct sk_buff *skb);
+int ilnp_tcp_xmit(const struct sock *sk, struct sk_buff *skb,
+		  struct flowi6 *fl6, u32 mark, int tclass, u32 priority,
+		  const struct ilnp_nonce *nonce);
 #endif

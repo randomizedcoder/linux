@@ -3,6 +3,7 @@
 #include <linux/unaligned.h>
 #include <net/ilnp.h>
 #include <net/ip6_checksum.h>
+#include <net/ipv6.h>
 #include <net/tcp.h>
 
 /* tcp_v6_fill_cb relocates the entire IPv6 control block, including
@@ -105,4 +106,54 @@ int ilnp_parse_update(const u8 *data, size_t len, struct ilnp_update *update,
 		loc->lifetime = get_unaligned_be16(p + 10);
 	}
 	return 0;
+}
+
+int ilnp_tcp_establish(struct sock *sk, const struct sk_buff *skb)
+{
+	struct ipv6_pinfo *np = inet6_sk(sk);
+	struct ilnp_path path = {
+		.local = ipv6_hdr(skb)->daddr,
+		.peer = ipv6_hdr(skb)->saddr,
+	};
+	struct ilnp_session *s;
+	struct ilnp_nonce rx;
+	u16 off = TCP_SKB_CB(skb)->header.h6.ilnp_nonce;
+	const u8 *tlv = skb_network_header(skb) + off;
+	int err;
+
+	if (!off || ilnp_parse_nonce(tlv, tlv[1] + 2, &rx))
+		return -EINVAL;
+	if (np->ilnp_session)
+		return -EALREADY;
+	s = ilnp_begin(sock_net(sk), &path, &np->ilnp.tx);
+	if (IS_ERR(s))
+		return PTR_ERR(s);
+	err = ilnp_confirm(s, &rx);
+	if (err) {
+		ilnp_put(s);
+		return err;
+	}
+	np->ilnp.rx = rx;
+	np->ilnp_session = s;
+	return 0;
+}
+
+int ilnp_tcp_xmit(const struct sock *sk, struct sk_buff *skb,
+		  struct flowi6 *fl6, u32 mark, int tclass, u32 priority,
+		  const struct ilnp_nonce *nonce)
+{
+	u8 header[16] __aligned(8);
+	struct ipv6_txoptions opt = {
+		.dst1opt = (struct ipv6_opt_hdr *)header,
+	};
+	int len;
+
+	len = ilnp_write_nonce(header, sizeof(header), IPPROTO_TCP, nonce);
+	if (len < 0 || skb_is_gso(skb) || skb->ip_summed != CHECKSUM_PARTIAL) {
+		kfree_skb(skb);
+		return -EOPNOTSUPP;
+	}
+	opt.opt_flen = len;
+	tcp_hdr(skb)->check = ~ilnp_tcp_sum(&fl6->saddr, &fl6->daddr, skb->len, 0);
+	return ip6_xmit(sk, skb, fl6, mark, &opt, tclass, priority);
 }

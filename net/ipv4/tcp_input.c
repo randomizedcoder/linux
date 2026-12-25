@@ -7035,6 +7035,13 @@ consume:
 		 *    state to ESTABLISHED..."
 		 */
 
+#ifdef CONFIG_IPV6_ILNP
+		if (sk->sk_family == AF_INET6 && inet6_sk(sk)->ilnp.tx.len &&
+		    ilnp_tcp_establish(sk, skb)) {
+			SKB_DR_SET(reason, TCP_FLAGS);
+			goto discard_and_undo;
+		}
+#endif
 		if (tcp_ecn_mode_any(tp))
 			tcp_ecn_rcv_synack(sk, skb, th,
 					   TCP_SKB_CB(skb)->ip_dsfield);

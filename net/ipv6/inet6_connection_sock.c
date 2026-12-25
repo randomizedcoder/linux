@@ -118,8 +118,14 @@ int inet6_csk_xmit(struct sock *sk, struct sk_buff *skb, struct flowi *fl_unused
 	rcu_read_lock();
 	skb_dst_set_noref(skb, dst);
 
-	res = ip6_xmit(sk, skb, fl6, sk->sk_mark, rcu_dereference(np->opt),
-		       np->tclass, READ_ONCE(sk->sk_priority));
+#ifdef CONFIG_IPV6_ILNP
+	if (np->ilnp.tx.len)
+		res = ilnp_tcp_xmit(sk, skb, fl6, sk->sk_mark, np->tclass,
+				    READ_ONCE(sk->sk_priority), &np->ilnp.tx);
+	else
+#endif
+		res = ip6_xmit(sk, skb, fl6, sk->sk_mark, rcu_dereference(np->opt),
+			       np->tclass, READ_ONCE(sk->sk_priority));
 	rcu_read_unlock();
 	return res;
 }

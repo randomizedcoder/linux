@@ -289,6 +289,16 @@ struct in6_flowlabel_req {
 #define IPV6_TRANSPARENT        75
 #define IPV6_UNICAST_IF         76
 #define IPV6_RECVFRAGSIZE	77
+/* Experimental ILNPv6 profile. Set nonce size in bytes before use. */
+#define IPV6_ILNP_STRICT	79
+#define IPV6_ILNP_INFO		80
+struct ipv6_ilnp_info {
+	__u32 negotiated;
+	__u32 nonce_size;
+	struct in6_addr local;
+	struct in6_addr peer;
+};
+
 #define IPV6_FREEBIND		78
 
 /*

@@ -563,7 +563,29 @@ int do_ipv6_setsockopt(struct sock *sk, int level, int optname,
 	sockopt_lock_sock(sk);
 
 	switch (optname) {
+#ifdef CONFIG_IPV6_ILNP
+	case IPV6_ILNP_STRICT:
+		if (!sk_is_tcp(sk) || sk->sk_type != SOCK_STREAM ||
+		    !sk->sk_ipv6only || sk->sk_bound_dev_if || sk->sk_reuseport) {
+			retv = -EOPNOTSUPP;
+			break;
+		}
+		if (optlen != sizeof(val) || (val != 4 && val != 12))
+			goto e_inval;
+		if (sk->sk_state != TCP_CLOSE || np->ilnp.tx.len) {
+			retv = -EALREADY;
+			break;
+		}
+		get_random_bytes(np->ilnp.tx.value, val);
+		np->ilnp.tx.len = val;
+		retv = 0;
+		break;
+#endif
 	case IPV6_V6ONLY:
+#ifdef CONFIG_IPV6_ILNP
+		if (np->ilnp.tx.len && !valbool)
+			goto e_inval;
+#endif
 		if (optlen < sizeof(int) ||
 		    inet_sk(sk)->inet_num)
 			goto e_inval;
@@ -1003,6 +1025,32 @@ int do_ipv6_getsockopt(struct sock *sk, int level, int optname,
 	if (copy_from_sockptr(&len, optlen, sizeof(int)))
 		return -EFAULT;
 	switch (optname) {
+#ifdef CONFIG_IPV6_ILNP
+	case IPV6_ILNP_INFO:
+	{
+		struct ipv6_ilnp_info info = {};
+		struct ilnp_path path;
+
+		if (!sk_is_tcp(sk) || sk->sk_type != SOCK_STREAM)
+			return -EOPNOTSUPP;
+		if (len < (int)sizeof(info))
+			return -EINVAL;
+		sockopt_lock_sock(sk);
+		info.nonce_size = np->ilnp.tx.len;
+		if (np->ilnp_session && sk->sk_state == TCP_ESTABLISHED) {
+			ilnp_read_path(np->ilnp_session, &path);
+			info.local = path.local;
+			info.peer = path.peer;
+			info.negotiated = 1;
+		}
+		sockopt_release_sock(sk);
+		len = sizeof(info);
+		if (copy_to_sockptr(optlen, &len, sizeof(len)) ||
+		    copy_to_sockptr(optval, &info, len))
+			return -EFAULT;
+		return 0;
+	}
+#endif
 	case MCAST_MSFILTER:
 		if (in_compat_syscall())
 			return compat_ipv6_get_msfilter(sk, optval, optlen, len);

@@ -147,6 +147,7 @@ TEST_PROGS_EXTENDED := \
 # end of TEST_PROGS_EXTENDED
 
 TEST_GEN_FILES := \
+	ilnp_tcp \
 	bind_bhash \
 	cmsg_sender \
 	fin_ack_lat \

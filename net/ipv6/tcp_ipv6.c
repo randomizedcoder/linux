@@ -153,6 +153,13 @@ static int tcp_v6_connect(struct sock *sk, struct sockaddr_unsized *uaddr,
 	if (usin->sin6_family != AF_INET6)
 		return -EAFNOSUPPORT;
 
+#ifdef CONFIG_IPV6_ILNP
+	if (np->ilnp.tx.len && (np->ilnp_session || sk->sk_bound_dev_if ||
+				sk->sk_reuseport || rcu_access_pointer(np->opt) ||
+				!sk->sk_ipv6only || ipv6_addr_v4mapped(&usin->sin6_addr) ||
+				ipv6_addr_is_multicast(&usin->sin6_addr)))
+		return -EOPNOTSUPP;
+#endif
 	if (psp_sk_assoc(sk))
 		return -EINVAL;
 
@@ -319,6 +326,10 @@ static int tcp_v6_connect(struct sock *sk, struct sockaddr_unsized *uaddr,
 		icsk->icsk_ext_hdr_len = opt->opt_flen +
 					 opt->opt_nflen;
 
+#ifdef CONFIG_IPV6_ILNP
+	if (np->ilnp.tx.len)
+		icsk->icsk_ext_hdr_len += np->ilnp.tx.len + 4;
+#endif
 	tp->rx_opt.mss_clamp = IPV6_MIN_MTU - sizeof(struct tcphdr) - sizeof(struct ipv6hdr);
 
 	inet->inet_dport = usin->sin6_port;
@@ -598,8 +609,16 @@ static int tcp_v6_send_synack(const struct sock *sk, struct dst_entry *dst,
 		opt = ireq->ipv6_opt;
 		if (!opt)
 			opt = rcu_dereference(np->opt);
-		err = ip6_xmit(sk, skb, fl6, skb->mark ? : READ_ONCE(sk->sk_mark),
-			       opt, tclass, READ_ONCE(sk->sk_priority));
+#ifdef CONFIG_IPV6_ILNP
+		if (np->ilnp.tx.len) {
+			struct tcp6_request_sock *r6 = (void *)req;
+
+			err = ilnp_tcp_xmit(sk, skb, fl6, skb->mark ?: READ_ONCE(sk->sk_mark),
+					    tclass, READ_ONCE(sk->sk_priority), &r6->ilnp.tx);
+		} else
+#endif
+			err = ip6_xmit(sk, skb, fl6, skb->mark ?: READ_ONCE(sk->sk_mark),
+				       opt, tclass, READ_ONCE(sk->sk_priority));
 		rcu_read_unlock();
 		err = net_xmit_eval(err);
 	}
@@ -817,6 +836,18 @@ static struct dst_entry *tcp_v6_route_req(const struct sock *sk,
 					  u32 tw_isn)
 {
 	tcp_v6_init_req(req, sk, skb, tw_isn);
+#ifdef CONFIG_IPV6_ILNP
+	if (tcp_inet6_sk(sk)->ilnp.tx.len) {
+		struct tcp6_request_sock *r6 = (void *)req;
+		u16 off = TCP_SKB_CB(skb)->header.h6.ilnp_nonce;
+		const u8 *tlv = skb_network_header(skb) + off;
+
+		if (!off || ilnp_parse_nonce(tlv, tlv[1] + 2, &r6->ilnp.rx))
+			return NULL;
+		r6->ilnp.tx.len = tcp_inet6_sk(sk)->ilnp.tx.len;
+		get_random_bytes(r6->ilnp.tx.value, r6->ilnp.tx.len);
+	}
+#endif
 
 	if (security_inet_conn_request(sk, skb, req))
 		return NULL;
@@ -1492,6 +1523,18 @@ static struct sock *tcp_v6_syn_recv_sock(const struct sock *sk, struct sk_buff *
 		inet_csk(newsk)->icsk_ext_hdr_len = opt->opt_nflen +
 						    opt->opt_flen;
 
+#ifdef CONFIG_IPV6_ILNP
+	if (np->ilnp.tx.len) {
+		struct tcp6_request_sock *r6 = (void *)req;
+
+		if (!req_unhash || !r6->ilnp.tx.len)
+			goto put_and_exit;
+		newnp->ilnp = r6->ilnp;
+		inet_csk(newsk)->icsk_ext_hdr_len += newnp->ilnp.tx.len + 4;
+		if (ilnp_tcp_establish(newsk, skb))
+			goto put_and_exit;
+	}
+#endif
 	tcp_ca_openreq_child(newsk, dst);
 
 	tcp_sync_mss(newsk, dst6_mtu(dst));
@@ -1771,6 +1814,15 @@ INDIRECT_CALLABLE_SCOPE int tcp_v6_rcv(struct sk_buff *skb)
 	if (!pskb_may_pull(skb, th->doff*4))
 		goto discard_it;
 
+#ifdef CONFIG_IPV6_ILNP
+	if (IP6CB(skb)->ilnp_nonce) {
+		hdr = ipv6_hdr(skb);
+		if (ilnp_tcp_sum(&hdr->saddr, &hdr->daddr, skb->len,
+				 skb_checksum(skb, 0, skb->len, 0)))
+			goto csum_error;
+		skb->ip_summed = CHECKSUM_UNNECESSARY;
+	} else
+#endif
 	if (skb_checksum_init(skb, IPPROTO_TCP, ip6_compute_pseudo))
 		goto csum_error;
 
@@ -1790,6 +1842,26 @@ lookup:
 	if (!sk)
 		goto no_tcp_socket;
 
+#ifdef CONFIG_IPV6_ILNP
+	if (sk->sk_state == TCP_TIME_WAIT && IP6CB(skb)->ilnp_nonce) {
+		inet_twsk_put(inet_twsk(sk));
+		goto discard_it;
+	}
+	if (sk_fullsock(sk)) {
+		const struct ilnp_handshake *hs = &tcp_inet6_sk(sk)->ilnp;
+		u16 off = IP6CB(skb)->ilnp_nonce;
+
+		if (!!hs->tx.len != !!off)
+			goto discard_and_relse;
+		if (off && hs->rx.len) {
+			const u8 *tlv = skb_network_header(skb) + off;
+
+			if (hs->rx.len != tlv[1] ||
+			    memcmp(hs->rx.value, tlv + 2, tlv[1]))
+				goto discard_and_relse;
+		}
+	}
+#endif
 	if (sk->sk_state == TCP_TIME_WAIT)
 		goto do_time_wait;
 
@@ -1799,6 +1871,20 @@ lookup:
 		struct sock *nsk;
 
 		sk = req->rsk_listener;
+#ifdef CONFIG_IPV6_ILNP
+		{
+			struct tcp6_request_sock *r6 = (void *)req;
+			u16 off = IP6CB(skb)->ilnp_nonce;
+			const u8 *tlv = skb_network_header(skb) + off;
+
+			if (!!tcp_inet6_sk(sk)->ilnp.tx.len != !!off ||
+			    (off && (r6->ilnp.rx.len != tlv[1] ||
+				     memcmp(r6->ilnp.rx.value, tlv + 2, tlv[1])))) {
+				reqsk_put(req);
+				goto discard_it;
+			}
+		}
+#endif
 		if (static_branch_unlikely(&ip6_min_hopcount) &&
 		    hdr->hop_limit < READ_ONCE(tcp_inet6_sk(sk)->min_hopcount)) {
 			__NET_INC_STATS(net, LINUX_MIB_TCPMINTTLDROP);
@@ -2093,6 +2179,19 @@ static void tcp6_destruct_sock(struct sock *sk)
 /* NOTE: A lot of things set to zero explicitly by call to
  *       sk_alloc() so need not be done here.
  */
+#ifdef CONFIG_IPV6_ILNP
+static void tcp_v6_ilnp_destroy(struct sock *sk)
+{
+	struct ipv6_pinfo *np = tcp_inet6_sk(sk);
+
+	if (np->ilnp_session) {
+		ilnp_put(np->ilnp_session);
+		np->ilnp_session = NULL;
+	}
+	tcp_v4_destroy_sock(sk);
+}
+#endif
+
 static int tcp_v6_init_sock(struct sock *sk)
 {
 	struct inet_connection_sock *icsk = inet_csk(sk);
@@ -2303,7 +2402,11 @@ struct proto tcpv6_prot = {
 	.accept			= inet_csk_accept,
 	.ioctl			= tcp_ioctl,
 	.init			= tcp_v6_init_sock,
+#ifdef CONFIG_IPV6_ILNP
+	.destroy		= tcp_v6_ilnp_destroy,
+#else
 	.destroy		= tcp_v4_destroy_sock,
+#endif
 	.shutdown		= tcp_shutdown,
 	.setsockopt		= tcp_setsockopt,
 	.getsockopt		= tcp_getsockopt,
