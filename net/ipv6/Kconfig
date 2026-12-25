@@ -24,6 +24,11 @@ config IPV6_ILNP
 	  Enable experimental Identifier-Locator Network Protocol state
 	  for opt-in IPv6 TCP sockets. If unsure, say N.
 
+config IPV6_ILNP_KUNIT_TEST
+	bool "KUnit tests for the ILNPv6 cache" if !KUNIT_ALL_TESTS
+	depends on IPV6_ILNP && KUNIT=y && NET_NS
+	default KUNIT_ALL_TESTS
+
 config IPV6_ROUTER_PREF
 	bool "IPv6: Router Preference (RFC 4191) support"
 	help
