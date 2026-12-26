@@ -2,7 +2,8 @@
 /* Run once per guest: ilnp_tcp server|client <server IPv6 address> SIZE [9002|9003].
  * SIZE is 4 or 12, or LOCAL/PEER such as 4/12 when the peer sends the other
  * length. Client stdin carries one marker per line. Query both sockets on
- * every echo. IPV6_ILNP_STRICT takes an int nonce length, IPV6_ILNP_INFO
+ * every echo. "close MARKER" marks the last echo and checks both EOFs.
+ * IPV6_ILNP_STRICT takes an int nonce length, IPV6_ILNP_INFO
  * returns a native-endian status pair, the two current network-order
  * addresses and the peer's nonce length.
  */
@@ -135,6 +136,25 @@ static void transfer(int fd, struct record *frame, int send_data)
 		buf += n;
 		len -= n;
 	}
+}
+
+/* Match the Go probe's final record flag. The client sends FIN first. */
+#define CLOSE_RECORD 2
+
+static void finish(int fd, int client)
+{
+	char byte;
+	int n;
+
+	if (client)
+		check(shutdown(fd, SHUT_WR), "client shutdown");
+	n = recv(fd, &byte, 1, 0);
+	check(n, "read EOF");
+	if (n)
+		error(1, 0, "data after final record");
+	if (!client)
+		check(shutdown(fd, SHUT_WR), "server shutdown");
+	check(close(fd), "close");
 }
 
 enum abi_operation {
@@ -411,6 +431,10 @@ int main(int argc, char **argv)
 			account(&frame);
 			query(child, size);
 			transfer(child, &frame, 1);
+			if (frame.payload[55] == CLOSE_RECORD) {
+				finish(child, 0);
+				return 0;
+			}
 		}
 	}
 	if (strcmp(argv[1], "client"))
@@ -432,12 +456,24 @@ int main(int argc, char **argv)
 			puts("paused");
 			pause();
 		}
+		if (!strncmp(frame.payload, "close ", 6)) {
+			if (strlen(frame.payload) != 39 || frame.payload[38] != '\n')
+				error(1, 0, "invalid final marker");
+			memmove(frame.payload, frame.payload + 6, 32);
+			memset(frame.payload + 32, 0, sizeof(frame.payload) - 32);
+			frame.payload[55] = CLOSE_RECORD;
+		}
 		transfer(fd, &frame, 1);
 		transfer(fd, &echo, 0);
 		if (memcmp(&frame, &echo, sizeof(frame)))
 			error(1, 0, "echo mismatch");
 		account(&echo);
 		query(fd, size);
+		if (frame.payload[55] == CLOSE_RECORD) {
+			finish(fd, 1);
+			printf("closed %llu\n", (unsigned long long)records);
+			return 0;
+		}
 		if (ready)
 			fputs(frame.payload, stdout);
 	}
