@@ -632,6 +632,24 @@ static bool ilnp_accept_offer(struct ilnp_session *s, const struct ilnp_update *
 	return true;
 }
 
+/* Sample the two lists separately so the test adds no lock ordering. */
+static void ilnp_log_membership(struct ilnp_session *s, u8 operation)
+{
+	struct ilnp_net *in = s->owner;
+	unsigned int count, pending;
+	size_t flows;
+
+	spin_lock_bh(&in->lock);
+	count = in->count;
+	pending = in->pending;
+	spin_unlock_bh(&in->lock);
+	spin_lock_bh(&s->lock);
+	flows = list_count_nodes(&s->flows);
+	spin_unlock_bh(&s->lock);
+	pr_info("ILNP membership op=%u sessions=%u pending=%u flows=%zu\n",
+		operation, count, pending, flows);
+}
+
 void ilnp_receive_lu(struct net *net, struct sk_buff *skb)
 {
 	u8 data[8 + ILNP_MAX_LOCATORS * 12];
@@ -655,6 +673,8 @@ void ilnp_receive_lu(struct net *net, struct sk_buff *skb)
 	ilnp_read_path(s, &path);
 	if (!ipv6_addr_equal(&path.peer, &hdr->saddr))
 		goto out;
+	if (IS_ENABLED(CONFIG_IPV6_ILNP_KUNIT_TEST))
+		ilnp_log_membership(s, lu.operation);
 	spin_lock_bh(&s->lock);
 	if (lu.operation == 2) {
 		if (ilnp_commit_ack(s, &lu) && IS_ENABLED(CONFIG_IPV6_ILNP_KUNIT_TEST))
