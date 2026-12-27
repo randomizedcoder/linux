@@ -96,8 +96,19 @@ static int ilnp_publish_locked(struct ilnp_session *s, const struct ilnp_path *p
 		 * locator after this publication. Never use it for replies.
 		 */
 		if (!ipv6_addr_equal(&old->path.local, &path->local)) {
+			int previous_ifindex = old->path.ifindex;
+
+			if (!previous_ifindex) {
+				struct net_device *dev;
+
+				rcu_read_lock();
+				dev = ipv6_dev_find(s->owner->net, &old->path.local, NULL);
+				if (dev)
+					previous_ifindex = dev->ifindex;
+				rcu_read_unlock();
+			}
 			s->previous_local = old->path.local;
-			s->previous_ifindex = old->path.ifindex;
+			s->previous_ifindex = previous_ifindex;
 			s->previous_until = jiffies + 60 * HZ;
 		}
 		rcu_assign_pointer(s->snapshot, next);
