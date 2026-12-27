@@ -230,14 +230,15 @@ struct ilnp_session *ilnp_lookup(struct net *net, const struct in6_addr *local,
 		if (!s->rx.len)
 			continue;
 		ilnp_read_path(s, &path);
-		if (!ipv6_addr_equal(local, &path.local) ||
+		if (!same_node(local, &path.local) ||
 		    !same_node(peer, &path.peer))
 			continue;
 		if (rx) {
 			if (s->rx.len != rx->len ||
 			    memcmp(s->rx.value, rx->value, rx->len))
 				continue;
-		} else if (!ipv6_addr_equal(peer, &path.peer)) {
+		} else if (!ipv6_addr_equal(local, &path.local) ||
+			   !ipv6_addr_equal(peer, &path.peer)) {
 			continue;
 		}
 		/* A nonce match identifies a session, not a valid new path. */
