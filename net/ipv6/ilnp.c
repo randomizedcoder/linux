@@ -48,6 +48,9 @@ struct ilnp_session {
 	struct ilnp_update advertised, pending;
 	struct ilnp_path candidate;
 	unsigned long candidate_until;
+	struct in6_addr previous_local;
+	int previous_ifindex;
+	unsigned long previous_until;
 	u64 pending_generation;
 	unsigned long retry_at;
 	unsigned int attempts;
@@ -88,8 +91,17 @@ static int ilnp_publish_locked(struct ilnp_session *s, const struct ilnp_path *p
 	else if (!same_node(&old->path.local, &path->local) ||
 		 !same_node(&old->path.peer, &path->peer))
 		err = -EINVAL;
-	else
+	else {
+		/* A packet sent before the ACK can arrive on the previous
+		 * locator after this publication. Never use it for replies.
+		 */
+		if (!ipv6_addr_equal(&old->path.local, &path->local)) {
+			s->previous_local = old->path.local;
+			s->previous_ifindex = old->path.ifindex;
+			s->previous_until = jiffies + 60 * HZ;
+		}
 		rcu_assign_pointer(s->snapshot, next);
+	}
 	if (err)
 		kfree(next);
 	else
@@ -333,8 +345,15 @@ static enum ilnp_rx_action ilnp_rx_path(struct ilnp_session *s,
 	lockdep_assert_held(&s->lock);
 	ilnp_read_path(s, &path);
 	if (!ipv6_addr_equal(&path.local, &hdr->daddr) ||
-	    (path.ifindex && path.ifindex != dif))
-		return ILNP_RX_DROP;
+	    (path.ifindex && path.ifindex != dif)) {
+		if (!has_nonce || !s->previous_ifindex ||
+		    s->previous_ifindex != dif ||
+		    !time_before(now, s->previous_until) ||
+		    !ipv6_addr_equal(&s->previous_local, &hdr->daddr) ||
+		    !ipv6_addr_equal(&path.peer, &hdr->saddr))
+			return ILNP_RX_DROP;
+		return ILNP_RX_DELIVER;
+	}
 	if (ipv6_addr_equal(&path.peer, &hdr->saddr))
 		return ILNP_RX_DELIVER;
 	if (!has_nonce || s->mobile)
